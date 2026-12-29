@@ -3,9 +3,9 @@
 //! Parsing cannot do this: it runs before the `$defs` bodies are known. The set operations can, so
 //! without this pass `canonicalize(doc)` and `intersect` over the same parts give different forms.
 //!
-//! Unions keep their references; a document holding a reference cycle is left as parsed.
+//! Unions keep their references, and so does every reference to a body on a reference cycle.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, mem, sync::Arc};
 
 use crate::canonical::{
     algebra,
@@ -16,7 +16,7 @@ use crate::canonical::{
     },
     negate,
     parse::{self, ParseOutput},
-    DefinitionMap, ROOT_DEFINITION_KEY,
+    DefinitionMap,
 };
 
 /// Intersections one pass may spend. Past it the document is left as parsed: still correct, but
@@ -32,16 +32,29 @@ pub(crate) fn through_targets(
     mut parsed: ParseOutput,
     ctx: &CanonicalizationContext,
 ) -> ParseOutput {
-    let Some(merged) = MergedDocument::of(&parsed, ctx) else {
+    let Some(mut merged) = MergedDocument::of(&parsed, ctx) else {
         return parsed;
     };
     let Some(root) = merged.merge(&parsed.root) else {
         return parsed;
     };
-    parsed.root = root;
-    parsed.definitions = merged.into_definitions();
+    let has_cycles = merged.has_cycles;
+    let merged_a_body = merged.merged_a_body;
+    let cyclic = mem::take(&mut merged.cyclic);
+    let unmerged_root = mem::replace(&mut parsed.root, root);
+    let unmerged_definitions = mem::replace(&mut parsed.definitions, merged.into_definitions());
     // Merging inlines targets, which can leave definitions unreferenced.
     parse::prune_unreachable_definitions(&parsed.root, &mut parsed.definitions);
+    // The parse resolved every cycle it could prove to accept all or no values. A merged body on a
+    // cycle can hold what such a proof needs, such as a `required` read through a `$ref`, and the
+    // merged form read again would then simplify further.
+    if has_cycles
+        && (merged_a_body || parsed.root != unmerged_root)
+        && emptiness::may_resolve_a_cycle(&parsed, &cyclic)
+    {
+        parsed.root = unmerged_root;
+        parsed.definitions = unmerged_definitions;
+    }
     parsed
 }
 
@@ -55,23 +68,31 @@ pub(crate) struct MergedDocument {
     plain: CanonicalizationContext,
     /// Whether bodies may be missing, which stops the merge of every schema naming one.
     is_partial: bool,
+    /// Whether some body or the root is on a reference cycle.
+    has_cycles: bool,
+    /// The bodies on a reference cycle.
+    cyclic: BTreeSet<Arc<str>>,
+    /// Whether the pass changed some body.
+    merged_a_body: bool,
 }
 
 impl MergedDocument {
     /// `None` where the document cannot be merged: it holds no reference, a shape `can_merge`
-    /// refuses, a reference cycle, or a body the pass could only approximate.
+    /// refuses, or a body the pass could only approximate.
     pub(crate) fn of(parsed: &ParseOutput, ctx: &CanonicalizationContext) -> Option<Self> {
         if !parsed.has_references || !can_merge(parsed) {
             return None;
         }
-        // Bails on a cycle: a partly merged cycle is meaningless, and an acyclic map is what lets
-        // `algebra::follow_references` walk without a visited set. The order puts each body after
-        // the bodies it references, so one pass suffices instead of one round per level of the
-        // chain.
-        let order = emptiness::dependency_order(&parsed.definitions)?;
+        // A body on a cycle is never read through, since a partly merged cycle is meaningless, and
+        // leaving them out is what lets `algebra::follow_references` walk without a visited set.
+        // The order puts each body after the bodies it references, so one pass suffices instead of
+        // one round per level of the chain.
+        let order = emptiness::dependency_order(&parsed.root, &parsed.definitions);
         let plain = ctx.fresh();
-        let mut resolving = resolving_context(&parsed.definitions, ctx);
-        for uri in order {
+        let mut resolving = resolving_context(&parsed.definitions, order.cyclic.clone(), ctx);
+        let mut merged_a_body = false;
+        let mut merged_on_a_cycle = false;
+        for uri in order.keys {
             let body = resolving
                 .targets()
                 .get(&uri)
@@ -86,12 +107,30 @@ impl MergedDocument {
             if merged == body {
                 continue;
             }
+            merged_a_body = true;
+            merged_on_a_cycle |= order.cyclic.contains(&uri);
             resolving.targets_mut().insert(uri, merged);
+        }
+        // Merging a body on a cycle can drop the reference that closes it. The body then leaves
+        // the cycle and merges further on the next read, so this form would not reproduce itself.
+        if merged_on_a_cycle {
+            // Merging closes no new cycle, so only the bodies on one can still be on one.
+            let on_cycles: DefinitionMap = order
+                .cyclic
+                .iter()
+                .map(|uri| (Arc::clone(uri), resolving.targets()[uri].clone()))
+                .collect();
+            if emptiness::dependency_order(&parsed.root, &on_cycles).cyclic != order.cyclic {
+                return None;
+            }
         }
         Some(Self {
             resolving,
             plain,
             is_partial: false,
+            has_cycles: order.has_cycles,
+            cyclic: order.cyclic,
+            merged_a_body,
         })
     }
 
@@ -116,10 +155,13 @@ impl MergedDocument {
             }
         }
         let mut document = Self {
-            resolving: resolving_context(&definitions, ctx)
+            resolving: resolving_context(&definitions, BTreeSet::new(), ctx)
                 .within(MERGE_BUDGET.saturating_mul(u64::try_from(roots).unwrap_or(u64::MAX))),
             plain: ctx.fresh(),
             is_partial: true,
+            has_cycles: false,
+            cyclic: BTreeSet::new(),
+            merged_a_body: false,
         };
         for uri in order {
             let body = &document.definitions()[&uri];
@@ -189,21 +231,21 @@ fn needed_approximation(ctx: &CanonicalizationContext) -> bool {
     ctx.saw_inexact_intersection() || ctx.outgrew_distribution()
 }
 
-/// A context that resolves references through `definitions`, which hold no cycle.
+/// A context that resolves references through `definitions`, except to the `cyclic` keys.
 fn resolving_context(
     definitions: &DefinitionMap,
+    cyclic: BTreeSet<Arc<str>>,
     ctx: &CanonicalizationContext,
 ) -> CanonicalizationContext {
     ctx.fresh()
         .within(MERGE_BUDGET)
-        .resolving(Arc::new(definitions.clone()), BTreeSet::new())
+        .resolving(Arc::new(definitions.clone()), cyclic)
 }
 
 /// Whether this document can be merged at all.
 ///
-/// Two shapes are refused: a `propertyNames` or violation schema holding a `$ref`, since
-/// resolving it can yield something an object leaf cannot hold, and a reference to the document
-/// root, which the definition map does not contain.
+/// A `propertyNames` or violation schema holding a `$ref` is refused, since resolving it can
+/// yield something an object leaf cannot hold.
 fn can_merge(parsed: &ParseOutput) -> bool {
     parsed
         .definitions
@@ -224,7 +266,6 @@ fn reads_only(schema: &Schema, definitions: &DefinitionMap) -> bool {
 
 fn mergeable(schema: &Schema) -> bool {
     match schema.kind() {
-        SchemaKind::Reference(uri) => uri.as_ref() != ROOT_DEFINITION_KEY,
         SchemaKind::Not(inner) | SchemaKind::TypedGroup { body: inner, .. } => mergeable(inner),
         SchemaKind::AllOf(branches) | SchemaKind::AnyOf(branches) => {
             branches.as_slice().iter().all(mergeable)
@@ -259,7 +300,8 @@ fn mergeable(schema: &Schema) -> bool {
                     .chain(leaf.additional.iter())
                     .all(mergeable)
         }
-        SchemaKind::MultiType(_)
+        SchemaKind::Reference(_)
+        | SchemaKind::MultiType(_)
         | SchemaKind::String(_)
         | SchemaKind::Integer(_)
         | SchemaKind::Number(_)

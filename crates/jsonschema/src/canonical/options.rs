@@ -898,9 +898,10 @@ impl PreparedDocument<'_> {
             let whole = (!parsed.is_isolated)
                 .then(|| ref_merge::MergedDocument::of(&parsed, context))
                 .flatten();
-            // The first pass gives up on a document with a recursive body, and lacks the bodies only
-            // a node simplified away names. The second resolves every subschema that reaches no
-            // recursive body, but none that names one or the document root.
+            // The first pass gives up on a document whose merge would break one of its cycles, and
+            // lacks the bodies only a node simplified away names. The second resolves every
+            // subschema that reaches no recursive body, but none that names one or the document
+            // root.
             let is_partial =
                 whole.is_none() || parsed.definitions.len() < parsed.read_definitions.len();
             let partial = is_partial

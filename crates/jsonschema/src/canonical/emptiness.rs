@@ -3,7 +3,7 @@
 //! `$ref` stays symbolic, so what sits behind one is invisible to leaf normalization. Deciding a
 //! target lets `parse` substitute `False` or `True` and the existing pipeline simplify the rest.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, iter, sync::Arc};
 
 use ahash::{AHashMap, AHashSet};
 
@@ -244,27 +244,42 @@ pub(crate) fn cyclic_definition_keys(
         .collect()
 }
 
-/// Every definition key, ordered so a body comes after every body it reads. `None` where the map
-/// holds a cycle, which allows no such order.
-pub(crate) fn dependency_order(definitions: &DefinitionMap) -> Option<Vec<Arc<str>>> {
-    // `#` is not a key of the map, so nothing resolves through it: the graph covers the definitions
-    // alone, against a root that references nothing.
-    let edges = reference_edges(&Schema::truthy(), definitions);
-    let mut order = Vec::with_capacity(definitions.len());
+/// The definition keys in an order that puts a body after every body it reads, except among the
+/// bodies of one cycle.
+pub(crate) struct DependencyOrder {
+    pub(crate) keys: Vec<Arc<str>>,
+    /// The keys on a reference cycle, the cycles through `#` included.
+    pub(crate) cyclic: BTreeSet<Arc<str>>,
+    /// Whether the root or a definition is on a reference cycle.
+    pub(crate) has_cycles: bool,
+}
+
+pub(crate) fn dependency_order(root: &Schema, definitions: &DefinitionMap) -> DependencyOrder {
+    let edges = reference_edges(root, definitions);
+    let mut keys = Vec::with_capacity(definitions.len());
+    let mut cyclic = BTreeSet::new();
+    let mut has_cycles = false;
     // Tarjan hands a component back once everything it reaches is out, so targets come first.
     for component in strongly_connected(&edges) {
-        if is_cyclic(&component, &edges) {
-            return None;
-        }
+        let is_on_cycle = is_cyclic(&component, &edges);
+        has_cycles |= is_on_cycle;
         // Tarjan walks targets too, so a component can name one the map does not hold - and `#`,
         // which is the root rather than an entry.
-        order.extend(
-            component
-                .into_iter()
-                .filter(|key| definitions.contains_key(key)),
-        );
+        for key in component {
+            if !definitions.contains_key(&key) {
+                continue;
+            }
+            if is_on_cycle {
+                cyclic.insert(Arc::clone(&key));
+            }
+            keys.push(key);
+        }
     }
-    Some(order)
+    DependencyOrder {
+        keys,
+        cyclic,
+        has_cycles,
+    }
 }
 
 /// Every definition key, ordered so a body comes after every body it reads. Only the bodies on one
@@ -572,6 +587,23 @@ pub(crate) fn resolve_definitions<E>(
         };
         simplified = Some(reparsed);
     }
+}
+
+/// Whether a proof could still resolve a body of `parsed` on a reference cycle to `true` or `false`.
+///
+/// `cyclic` holds every definition on a cycle.
+pub(crate) fn may_resolve_a_cycle(parsed: &ParseOutput, cyclic: &BTreeSet<Arc<str>>) -> bool {
+    let edges = reference_edges(&parsed.root, &parsed.definitions);
+    let keys: AHashSet<Arc<str>> = edges.keys().cloned().collect();
+    // Bodies that accept every value through a cycle name nothing but references, and the cycle
+    // passes through at least one of them.
+    let may_accept_all = cyclic
+        .iter()
+        .map(AsRef::as_ref)
+        .chain(iter::once(ROOT_DEFINITION_KEY))
+        .any(|key| body_of(parsed, key).is_some_and(|body| names_only(body, &keys)));
+    (may_accept_all && !unconstrained_members(parsed, &edges).is_empty())
+        || !plausible_assumptions(parsed, guarded_members(&edges)).is_empty()
 }
 
 /// Keys whose body names nothing but other such keys.
