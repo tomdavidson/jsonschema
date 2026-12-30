@@ -75,3 +75,4 @@ jobs:
           bin: jsonschema-cli
           manifest-path: crates/jsonschema-cli/Cargo.toml
           target: ${{ matrix.target }}
+          checksum: sha256
