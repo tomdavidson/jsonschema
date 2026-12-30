@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **CLI**: SHA-256 checksum files for release binaries, one `jsonschema-cli-<target>.sha256` per target.
+
 ### Performance
 
 - Building a validator up to 7% faster, most for schemas with many keywords.
